@@ -213,7 +213,7 @@ impl CustomBackend for Breaks {
     }
 }
 
-/// The chat endpoint behind the custom backend is the one that must not be asked.
+/// The chat endpoint that comes after the custom backend is the one that must not be asked.
 #[tokio::test]
 async fn a_custom_backend_that_broke_off_is_not_followed_either() {
     let (second, unseen) = whole();

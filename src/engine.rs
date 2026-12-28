@@ -747,11 +747,11 @@ impl Engine {
             // The service may have counted more by then, but its count may also be behind.
             let counted = match &err {
                 Error::Stopped { usage, .. } => {
-                    let cache_is_apart = self
+                    let apart = self
                         .endpoints
                         .iter()
                         .any(|ep| ep.id == candidate.endpoint_id && cache_is_apart(ep));
-                    usage_microdollars(&candidate.model, usage, cache_is_apart)
+                    usage_microdollars(&candidate.model, usage, apart)
                 }
                 _ => 0,
             };
