@@ -19,35 +19,51 @@ pub(super) struct Shape {
     pub(super) refusal_fallback: bool,
 }
 
+/// The optional parts that a refusal names, as the adapter of the protocol reads it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct Named {
+    /// A field that holds the schema.
+    pub(super) schema_field: bool,
+    /// The schema, by such a field or by the word alone.
+    pub(super) schema: bool,
+    /// The effort.
+    pub(super) effort: bool,
+    /// The switch for thinking.
+    pub(super) thinking_switch: bool,
+    /// The count of the tokens of a stream.
+    pub(super) stream_usage: bool,
+    /// The model that answers what another one declines.
+    pub(super) refusal_fallback: bool,
+}
+
+/// The text of a refusal, to look for the names of fields in.
+pub(super) struct Refusal(String);
+
+impl Refusal {
+    pub(super) fn new(text: &str) -> Self {
+        Self(text.to_lowercase())
+    }
+
+    /// True when the refusal holds one of these words. They are given in lower case.
+    pub(super) fn names(&self, words: &[&str]) -> bool {
+        words.iter().any(|w| self.0.contains(w))
+    }
+}
+
 impl Shape {
     /// Takes out the optional parts that a refusal names, or all of them when it names none that
-    /// were sent. False when there was nothing left to take out. `effort_holder` is the field of
-    /// the protocol that holds the effort, where it has one.
-    pub(super) fn give_up(&mut self, effort_holder: Option<&str>, refusal: &str) -> bool {
-        let refusal = refusal.to_lowercase();
-        let names = |words: &[&str]| words.iter().any(|w| refusal.contains(w));
-        let schema_field = names(&[
-            "json_schema",
-            "response_format",
-            "text.format",
-            "output_config.format",
-        ]);
-        let schema = schema_field || names(&["schema"]);
-        // The field around the effort may hold the schema too, so the name of such a field alone
-        // means the effort only when the refusal is not about the schema.
-        let around_effort = effort_holder.is_some_and(|holder| names(&[holder]));
-        let effort = names(&["effort"])
-            || (around_effort && !schema)
-            || (names(&["thinking"]) && !names(&["enable_thinking"]));
+    /// were sent. False when there was nothing left to take out.
+    pub(super) fn give_up(&mut self, named: Named) -> bool {
         // Some families have their effort inside the field of the switch.
-        let switch = names(&[THINKING_SWITCH, "thinking"]) || (effort && !self.effort);
+        let switch = named.thinking_switch || (named.effort && !self.effort);
 
-        let drop_usage = self.stream_usage && names(&["stream_options"]);
+        let drop_usage = self.stream_usage && named.stream_usage;
         let drop_switch = self.thinking_switch && switch;
-        let drop_effort = self.effort && effort;
-        let drop_fallback = self.refusal_fallback && names(&["fallback"]);
+        let drop_effort = self.effort && named.effort;
+        let drop_fallback = self.refusal_fallback && named.refusal_fallback;
         // Beside the count, the word alone means the schema that the request itself has to match.
-        let drop_schema = self.strict_schema && (schema_field || (schema && !drop_usage));
+        let drop_schema =
+            self.strict_schema && (named.schema_field || (named.schema && !drop_usage));
         let unnamed = !(drop_schema || drop_usage || drop_switch || drop_effort || drop_fallback);
         let had_any = self.strict_schema
             || self.stream_usage

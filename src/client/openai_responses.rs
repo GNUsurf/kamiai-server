@@ -5,7 +5,7 @@ use serde_json::{json, Value};
 use crate::discovery::EndpointConfig;
 use crate::policy::Effort;
 
-use super::shape::Shape;
+use super::shape::{Named, Refusal, Shape};
 use super::types::{Role, Usage, WireOutcome};
 use super::wire::{
     effort_inside, error_detail, non_empty_str, stream_failure, take_counts, Answer, RequestParts,
@@ -18,8 +18,26 @@ const REASONING: &str = "reasoning";
 pub(super) struct OpenAiResponses;
 
 impl Wire for OpenAiResponses {
-    fn effort_holder(&self) -> Option<&'static str> {
-        Some(REASONING)
+    fn named(&self, refusal: &str) -> Named {
+        let refusal = Refusal::new(refusal);
+        let schema_field = refusal.names(&[
+            "text.format",
+            "json_schema",
+            "response_format",
+            "output_config.format",
+        ]);
+        let schema = schema_field || refusal.names(&["schema"]);
+        // The name of the field around the effort means the effort, unless the refusal is about
+        // the schema.
+        let effort = refusal.names(&["effort"])
+            || (refusal.names(&[REASONING]) && !schema)
+            || (refusal.names(&["thinking"]) && !refusal.names(&["enable_thinking"]));
+        Named {
+            schema_field,
+            schema,
+            effort,
+            ..Named::default()
+        }
     }
 
     fn effort_fields(
@@ -222,5 +240,95 @@ mod tests {
                 said("What is it called?"),
             ])
         );
+    }
+
+    #[test]
+    fn a_refusal_names_the_parts_of_a_responses_request() {
+        let schema = Named {
+            schema_field: true,
+            schema: true,
+            ..Named::default()
+        };
+        let effort = Named {
+            effort: true,
+            ..Named::default()
+        };
+        for (refusal, named) in [
+            ("Invalid schema for response_format 'answer'", schema),
+            ("Unsupported parameter: 'text.format'", schema),
+            ("Unknown parameter: 'json_schema'", schema),
+            (
+                "the schema is too deep",
+                Named {
+                    schema: true,
+                    ..Named::default()
+                },
+            ),
+            ("Unsupported parameter: 'reasoning.effort'", effort),
+            ("Unknown parameter: 'REASONING'", effort),
+            // Beside the schema, the field around the effort is not the effort.
+            ("reasoning models take no json_schema", schema),
+            ("This model does not support thinking", effort),
+            ("enable_thinking is not a field", Named::default()),
+            // The parts of other protocols are no parts of this one.
+            ("Unknown parameter: 'output_config'", Named::default()),
+            ("Unknown parameter: 'fallbacks'", Named::default()),
+            ("Unknown parameter: 'stream_options'", Named::default()),
+            (
+                "Unknown parameter: 'chat_template_kwargs'",
+                Named::default(),
+            ),
+            ("max_output_tokens is too large", Named::default()),
+        ] {
+            assert_eq!(OpenAiResponses.named(refusal), named, "{refusal}");
+        }
+    }
+
+    #[test]
+    fn a_responses_stream_event_tells_a_failure() {
+        let shape = Shape {
+            max_tokens: 50,
+            strict_schema: false,
+            stream: true,
+            stream_usage: false,
+            thinking_switch: false,
+            effort: false,
+            refusal_fallback: false,
+        };
+        let step = |data: &str| {
+            let mut answer = Answer::new(None);
+            let v: Value = serde_json::from_str(data).expect("event");
+            let step = OpenAiResponses.stream(shape).event(data, &v, &mut answer);
+            (step, answer.usage)
+        };
+
+        let (failed, usage) = step(
+            r#"{"type":"response.failed","response":{"error":{"code":"server_error","message":"boom"},"usage":{"input_tokens":7,"output_tokens":2}}}"#,
+        );
+        let Step::Failed(message) = failed else {
+            panic!("the failed response is a failure");
+        };
+        assert_eq!(
+            message,
+            r#"{"error":{"code":"server_error","message":"boom"}}"#
+        );
+        assert_eq!((usage.input_tokens, usage.output_tokens), (7, 2));
+
+        // A failed response without an error object is a failure all the same.
+        let unsaid = r#"{"type":"response.failed","response":{"status":"failed"}}"#;
+        assert!(matches!(step(unsaid).0, Step::Failed(message) if message.is_empty()));
+
+        // An error event without an error object fails in its own words.
+        let bare = r#"{"type":"error","code":"rate_limit_exceeded","message":"slow down"}"#;
+        assert!(matches!(step(bare).0, Step::Failed(message) if message == bare));
+
+        for data in [
+            r#"{"type":"response.output_text.delta","delta":"hi"}"#,
+            r#"{"type":"response.created","response":{"model":"m","error":null}}"#,
+        ] {
+            assert!(matches!(step(data).0, Step::More), "{data}");
+        }
+        let whole = r#"{"type":"response.completed","response":{"status":"completed"}}"#;
+        assert!(matches!(step(whole).0, Step::Done));
     }
 }

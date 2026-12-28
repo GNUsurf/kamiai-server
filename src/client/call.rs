@@ -126,7 +126,7 @@ pub(crate) async fn call_endpoint<'cb>(
                     max_window: parse_context_window(&text),
                 });
             }
-            if shape.give_up(wire.effort_holder(), &text) {
+            if shape.give_up(wire.named(&text)) {
                 continue;
             }
         }

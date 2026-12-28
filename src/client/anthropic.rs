@@ -7,7 +7,7 @@ use crate::discovery::EndpointConfig;
 use crate::policy::Effort;
 use crate::secret::Secret;
 
-use super::shape::Shape;
+use super::shape::{Named, Refusal, Shape};
 use super::types::{Attempt, Usage, WireOutcome, DEFAULT_MAX_TOKENS};
 use super::wire::{
     effort_inside, error_detail, non_empty_str, stream_failure, take_counts, Answer, RequestParts,
@@ -29,8 +29,27 @@ impl Wire for Anthropic {
         true
     }
 
-    fn effort_holder(&self) -> Option<&'static str> {
-        Some(OUTPUT_CONFIG)
+    fn named(&self, refusal: &str) -> Named {
+        let refusal = Refusal::new(refusal);
+        let schema_field = refusal.names(&[
+            "output_config.format",
+            "json_schema",
+            "response_format",
+            "text.format",
+        ]);
+        let schema = schema_field || refusal.names(&["schema"]);
+        // The field around the effort holds the schema too, so its name alone means the effort
+        // only when the refusal is not about the schema.
+        let effort = refusal.names(&["effort"])
+            || (refusal.names(&[OUTPUT_CONFIG]) && !schema)
+            || (refusal.names(&["thinking"]) && !refusal.names(&["enable_thinking"]));
+        Named {
+            schema_field,
+            schema,
+            effort,
+            refusal_fallback: refusal.names(&["fallback"]),
+            ..Named::default()
+        }
     }
 
     fn effort_fields(
@@ -283,5 +302,102 @@ impl StreamEvents for Events {
             answer.usage = sum_usage(&attempts);
         }
         answer.outcome(attempts)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_refusal_names_the_parts_of_an_anthropic_request() {
+        let schema = Named {
+            schema_field: true,
+            schema: true,
+            ..Named::default()
+        };
+        let effort = Named {
+            effort: true,
+            ..Named::default()
+        };
+        for (refusal, named) in [
+            (
+                "output_config.format: Extra inputs are not permitted",
+                schema,
+            ),
+            ("Unsupported parameter: response_format", schema),
+            (
+                "the schema is too deep",
+                Named {
+                    schema: true,
+                    ..Named::default()
+                },
+            ),
+            ("output_config: Extra inputs are not permitted", effort),
+            ("output_config.effort: Input should be 'low'", effort),
+            ("This model does not support THINKING", effort),
+            ("enable_thinking is not a field", Named::default()),
+            (
+                "fallbacks: Extra inputs are not permitted",
+                Named {
+                    refusal_fallback: true,
+                    ..Named::default()
+                },
+            ),
+            // The parts of other protocols are no parts of this one.
+            ("Unknown parameter: reasoning", Named::default()),
+            ("Unknown parameter: stream_options", Named::default()),
+            ("Unknown parameter: chat_template_kwargs", Named::default()),
+            (
+                "max_tokens: Input should be less than 4096",
+                Named::default(),
+            ),
+        ] {
+            assert_eq!(Anthropic.named(refusal), named, "{refusal}");
+        }
+    }
+
+    #[test]
+    fn an_anthropic_stream_event_tells_a_failure() {
+        let shape = Shape {
+            max_tokens: 50,
+            strict_schema: false,
+            stream: true,
+            stream_usage: false,
+            thinking_switch: false,
+            effort: false,
+            refusal_fallback: false,
+        };
+        let step = |data: &str| {
+            let mut answer = Answer::new(None);
+            let v: Value = serde_json::from_str(data).expect("event");
+            let step = Anthropic.stream(shape).event(data, &v, &mut answer);
+            (step, answer.usage)
+        };
+
+        let (failed, usage) = step(
+            r#"{"type":"error","error":{"type":"overloaded_error","message":"Overloaded"},"usage":{"input_tokens":7,"output_tokens":2}}"#,
+        );
+        let Step::Failed(message) = failed else {
+            panic!("the error event is a failure");
+        };
+        assert_eq!(
+            message,
+            r#"{"error":{"message":"Overloaded","type":"overloaded_error"}}"#
+        );
+        assert_eq!((usage.input_tokens, usage.output_tokens), (7, 2));
+
+        // An error event without an error object fails in its own words.
+        let bare = r#"{"type":"error","message":"gone"}"#;
+        assert!(matches!(step(bare).0, Step::Failed(message) if message == bare));
+
+        for data in [
+            r#"{"type":"content_block_delta","delta":{"type":"text_delta","text":"hi"}}"#,
+            r#"{"type":"ping"}"#,
+            r#"{"type":"message_delta","delta":{"stop_reason":"end_turn"},"error":null}"#,
+        ] {
+            assert!(matches!(step(data).0, Step::More), "{data}");
+        }
+        assert!(matches!(step(r#"{"type":"message_stop"}"#).0, Step::Close));
     }
 }

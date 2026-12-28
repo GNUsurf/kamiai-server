@@ -10,7 +10,7 @@ use crate::quirks::takes_max_effort;
 use crate::secret::Secret;
 
 use super::http::{truncate, MAX_ERROR_CHARS};
-use super::shape::{Shape, THINKING_SWITCH};
+use super::shape::{Named, Shape, THINKING_SWITCH};
 use super::types::{Attempt, InferenceRequest, StreamChunk, Usage, WireOutcome};
 use super::{anthropic, openai_chat, openai_responses};
 
@@ -42,10 +42,8 @@ pub(super) trait Wire: Sync {
         false
     }
 
-    /// The field that holds the effort, where a refusal may name it in place of the effort.
-    fn effort_holder(&self) -> Option<&'static str> {
-        None
-    }
+    /// The optional parts of a request that a refusal names, in the words of this protocol.
+    fn named(&self, refusal: &str) -> Named;
 
     /// The fields that tell a model how hard to think: none, one, or on a chat endpoint also the
     /// switch beside the effort.

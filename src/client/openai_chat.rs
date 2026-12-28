@@ -7,7 +7,7 @@ use crate::discovery::EndpointConfig;
 use crate::policy::Effort;
 use crate::quirks::{quirks_for_model, ThinkingStyle};
 
-use super::shape::{Shape, THINKING_SWITCH};
+use super::shape::{Named, Refusal, Shape, THINKING_SWITCH};
 use super::types::{Usage, WireOutcome};
 use super::wire::{
     error_detail, non_empty_str, stream_failure, take_counts, Answer, RequestParts, Step,
@@ -29,6 +29,27 @@ pub(super) struct ChatCompletions {
 impl Wire for ChatCompletions {
     fn counts_a_stream_when_asked(&self) -> bool {
         true
+    }
+
+    fn named(&self, refusal: &str) -> Named {
+        let refusal = Refusal::new(refusal);
+        let schema_field = refusal.names(&[
+            "json_schema",
+            "response_format",
+            "text.format",
+            "output_config.format",
+        ]);
+        let thinking = refusal.names(&["thinking"]);
+        Named {
+            schema_field,
+            schema: schema_field || refusal.names(&["schema"]),
+            // The switch has thinking in its name, and is not the effort.
+            effort: refusal.names(&["effort"])
+                || (thinking && !refusal.names(&["enable_thinking"])),
+            thinking_switch: thinking || refusal.names(&[THINKING_SWITCH]),
+            stream_usage: refusal.names(&["stream_options"]),
+            ..Named::default()
+        }
     }
 
     fn effort_fields(
@@ -353,6 +374,111 @@ mod tests {
             let body = body("openai_chat", base_url, &req);
             assert_eq!(body[name], 50, "{base_url}");
             assert!(body.get(other).is_none(), "{base_url}");
+        }
+    }
+
+    #[test]
+    fn a_refusal_names_the_parts_of_a_chat_request() {
+        let schema = Named {
+            schema_field: true,
+            schema: true,
+            ..Named::default()
+        };
+        let effort = Named {
+            effort: true,
+            ..Named::default()
+        };
+        let switch = Named {
+            thinking_switch: true,
+            ..Named::default()
+        };
+        for (refusal, named) in [
+            ("Unknown parameter: 'response_format'", schema),
+            ("Invalid JSON_SCHEMA", schema),
+            (
+                "the schema is too deep",
+                Named {
+                    schema: true,
+                    ..Named::default()
+                },
+            ),
+            ("Unsupported parameter: 'reasoning_effort'", effort),
+            ("Unknown parameter: 'chat_template_kwargs'", switch),
+            ("enable_thinking is not a field", switch),
+            (
+                "This model does not support thinking",
+                Named {
+                    effort: true,
+                    thinking_switch: true,
+                    ..Named::default()
+                },
+            ),
+            (
+                "Unknown parameter: 'stream_options'",
+                Named {
+                    stream_usage: true,
+                    ..Named::default()
+                },
+            ),
+            // The count is refused for a schema of its own, which is not the one of the answer.
+            (
+                "stream_options does not match its schema",
+                Named {
+                    schema: true,
+                    stream_usage: true,
+                    ..Named::default()
+                },
+            ),
+            // The parts of other protocols are no parts of this one.
+            ("Unknown parameter: 'reasoning'", Named::default()),
+            ("Unknown parameter: 'output_config'", Named::default()),
+            ("Unknown parameter: 'fallbacks'", Named::default()),
+            ("max_tokens is too large", Named::default()),
+        ] {
+            for wire in [&OPENAI_CHAT, &GOOGLE] {
+                assert_eq!(wire.named(refusal), named, "{refusal}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_chat_stream_event_tells_a_failure() {
+        let shape = Shape {
+            max_tokens: 50,
+            strict_schema: false,
+            stream: true,
+            stream_usage: true,
+            thinking_switch: false,
+            effort: false,
+            refusal_fallback: false,
+        };
+        for wire in [&OPENAI_CHAT, &GOOGLE] {
+            let step = |data: &str| {
+                let mut answer = Answer::new(None);
+                let v: Value = serde_json::from_str(data).expect("event");
+                let step = wire.stream(shape).event(data, &v, &mut answer);
+                (step, answer.usage)
+            };
+
+            let (failed, usage) = step(
+                r#"{"error":{"code":503,"message":"overloaded"},"usage":{"prompt_tokens":7,"completion_tokens":2}}"#,
+            );
+            let Step::Failed(message) = failed else {
+                panic!("the error object is a failure");
+            };
+            assert_eq!(message, r#"{"error":{"code":503,"message":"overloaded"}}"#);
+            assert_eq!((usage.input_tokens, usage.output_tokens), (7, 2));
+
+            // An error event without an error object fails in its own words.
+            let bare = r#"{"type":"error","message":"gone"}"#;
+            assert!(matches!(step(bare).0, Step::Failed(message) if message == bare));
+
+            for data in [
+                r#"{"model":"m","choices":[{"delta":{"content":"hi"}}]}"#,
+                r#"{"choices":[{"delta":{},"finish_reason":"stop"}],"error":null}"#,
+            ] {
+                assert!(matches!(step(data).0, Step::More), "{data}");
+            }
         }
     }
 }
