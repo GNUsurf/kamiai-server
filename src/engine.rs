@@ -3,9 +3,9 @@ use std::time::{Duration, Instant};
 
 use crate::client::{
     build_direct_http_client, build_http_client, call_endpoint, finalize_response, CallRules,
-    CustomBackend, InferenceRequest, InferenceResponse, StreamChunk, Usage,
+    CustomBackend, InferenceRequest, InferenceResponse, StreamChunk, Usage, WireOutcome,
 };
-use crate::concurrency::{ConcurrencyController, ConcurrencySnapshot};
+use crate::concurrency::{ConcurrencyController, ConcurrencyPermit, ConcurrencySnapshot};
 use crate::cost::{
     answer_cost, attempts_cost, compute_microdollars, estimate_tokens, price_known,
     usage_microdollars, Budget,
@@ -187,21 +187,22 @@ impl Engine {
         let candidates = self.gather_candidates(req, input_tokens).await;
 
         if candidates.is_empty() {
-            return match req.policy.spend {
-                SpendPolicy::FreeOnly => Err(Error::NoFreeEndpoint),
-                _ => Err(Error::NoEndpoint),
-            };
+            return Err(nothing_to_ask(req));
         }
 
         let mut ranked = rank_candidates(candidates, &req.job, &req.policy);
-        let mut last_err: Option<Error> = None;
+        let mut search = Search {
+            input_tokens,
+            last_err: None,
+            rediscovered: Vec::new(),
+        };
 
         // No budget can be kept for a model whose price is unknown, so it is not called.
         if self.keeps_a_budget(req) {
             ranked.retain(|c| {
                 let known = c.cost_class != CostClass::Unknown;
-                if !known && last_err.is_none() {
-                    last_err = Some(Error::PriceUnknown {
+                if !known && search.last_err.is_none() {
+                    search.last_err = Some(Error::PriceUnknown {
                         endpoint: c.endpoint_id.clone(),
                         model: c.model.id.clone(),
                     });
@@ -210,282 +211,292 @@ impl Engine {
             });
         }
 
-        // When policy prefers free endpoints, spill and wait across free candidates first so a
-        // saturated free endpoint never silently spills to a paid host. Only advance to paid
-        // candidates (still gated by consent/budget) if every free candidate fails at runtime.
-        let prefers_free = matches!(
-            req.policy.spend,
-            SpendPolicy::FreeOnly | SpendPolicy::FreePreferredWithConsent
-        ) || req.job.background;
-        let pools: Vec<Vec<Candidate>> = if prefers_free {
-            let (free_pool, paid_pool): (Vec<_>, Vec<_>) = ranked
-                .into_iter()
-                .partition(|c| c.cost_class == CostClass::Free);
-            let mut out = Vec::new();
-            if !free_pool.is_empty() {
-                out.push(free_pool);
-            }
-            if !paid_pool.is_empty() {
-                out.push(paid_pool);
-            }
-            out
-        } else {
-            vec![ranked]
-        };
-
-        let streaming = on_chunk.is_some();
-        // Endpoints whose models were already looked up again in this call.
-        let mut rediscovered: Vec<String> = Vec::new();
-
-        for mut remaining in pools {
+        for mut remaining in pools(ranked, req) {
             while !remaining.is_empty() {
                 req.stop.check()?;
-
-                // Pass 1: immediate spillover to the highest-ranked candidate with an idle slot.
-                let acquired = remaining.iter().enumerate().find_map(|(idx, c)| {
-                    self.concurrency
-                        .try_acquire(&c.endpoint_id)
-                        .map(|permit| (idx, permit))
-                });
-
-                // Check spend/consent policy on the next candidate before waiting on a paid slot.
-                if acquired.is_none() {
-                    if let Some(first) = remaining.first() {
-                        if first.cost_class != CostClass::Free {
-                            self.enforce_paid_policy(first, req)?;
-                        }
-                    }
-                }
-
-                // Pass 2: all remaining candidates in this pool are saturated; wait for a free permit.
-                let (chosen_idx, _permit) = match acquired {
-                    Some(pair) => pair,
-                    None => {
-                        let ids: Vec<String> =
-                            remaining.iter().map(|c| c.endpoint_id.clone()).collect();
-                        self.concurrency
-                            .acquire_any(&ids, &req.stop, Some(self.slot_wait_timeout))
-                            .await?
-                    }
-                };
-
-                let candidate = remaining.remove(chosen_idx);
-                let is_free = candidate.cost_class == CostClass::Free;
-
-                if !is_free {
+                let (candidate, _permit) = self.next_with_a_slot(&mut remaining, req).await?;
+                if candidate.cost_class != CostClass::Free {
                     self.enforce_paid_policy(&candidate, req)?;
                 }
-
-                // What this candidate has already passed on to the caller.
-                let mut heard: Option<String> = None;
-                let mut relay = |chunk: StreamChunk| {
-                    let (StreamChunk::Text(t) | StreamChunk::Reasoning(t)) = &chunk;
-                    heard.get_or_insert_with(String::new).push_str(t);
-                    if let Some(cb) = on_chunk.as_deref_mut() {
-                        cb(chunk);
-                    }
-                };
-
-                let started = Instant::now();
-                match candidate.kind {
+                let asked = match candidate.kind {
                     CandidateKind::CustomBackend => {
-                        let Some(backend) = self
-                            .custom_backends
-                            .iter()
-                            .find(|b| b.id() == candidate.endpoint_id)
-                        else {
-                            continue;
-                        };
-                        let call_res = if streaming {
-                            backend
-                                .infer_stream(&candidate.model.id, req, &mut relay)
-                                .await
-                        } else {
-                            backend.infer(&candidate.model.id, req).await
-                        };
-                        match no_second_answer(call_res, &heard, &candidate.endpoint_id) {
-                            Ok(mut resp) => {
-                                resp.was_free = is_free;
-                                resp.cost_microdollars = resp.cost_microdollars.or_else(|| {
-                                    answer_cost(
-                                        &candidate.model,
-                                        is_free,
-                                        &resp.usage,
-                                        false,
-                                        &candidate.estimate,
-                                    )
-                                });
-                                resp.decision_reason = candidate.reason;
-                                self.concurrency.record_success(&candidate.endpoint_id);
-                                self.health.record_speed(
-                                    &candidate.endpoint_id,
-                                    &candidate.model.id,
-                                    resp.usage.output_tokens,
-                                    started.elapsed(),
-                                );
-                                if !is_free {
-                                    self.record_spend(resp.cost_microdollars.unwrap_or(0));
-                                }
-                                return Ok(resp);
-                            }
-                            Err(err @ (Error::Stopped { .. } | Error::Cancelled)) => {
-                                return Err(self.stopped(err, &candidate, heard));
-                            }
-                            Err(err) => {
-                                if matches!(
-                                    err,
-                                    Error::RateLimited { .. } | Error::Provider { status: 503, .. }
-                                ) {
-                                    self.concurrency.record_overload(&candidate.endpoint_id);
-                                }
-                                if err.trips_breaker() {
-                                    self.health
-                                        .trip_model(&candidate.endpoint_id, &candidate.model.id);
-                                }
-                                last_err = Some(err);
-                            }
-                        }
+                        self.ask_backend(req, candidate, on_chunk.as_deref_mut(), &mut search)
+                            .await
                     }
                     CandidateKind::HttpEndpoint => {
-                        let Some(ep) = self
-                            .endpoints
-                            .iter()
-                            .find(|e| e.id == candidate.endpoint_id)
-                        else {
-                            continue;
-                        };
-                        let active_secrets = req.secrets_ref().unwrap_or(self.secrets.as_ref());
-                        let key = match ep.resolve_key_async(active_secrets).await {
-                            Ok(k) => k,
-                            Err(e) => {
-                                last_err = Some(e);
-                                continue;
-                            }
-                        };
-                        let rules = CallRules {
-                            exact_base: self.exact_base_urls,
-                            refusal_fallback: req.refusal_fallback
-                                && (ep.free || self.may_pay_any_price(req)),
-                        };
-                        let res = call_endpoint(
-                            self.http_for(ep),
-                            ep,
-                            key.as_ref(),
-                            &candidate.model.id,
+                        self.ask_endpoint(
                             req,
-                            rules,
-                            if streaming { Some(&mut relay) } else { None },
+                            candidate,
+                            on_chunk.as_deref_mut(),
+                            &mut remaining,
+                            &mut search,
                         )
-                        .await;
-                        match no_second_answer(res, &heard, &ep.id) {
-                            Ok(outcome) => {
-                                let elapsed = started.elapsed();
-                                self.concurrency.record_success(&ep.id);
-                                self.health.record_speed(
-                                    &ep.id,
-                                    &candidate.model.id,
-                                    outcome.usage.output_tokens,
-                                    elapsed,
-                                );
-                                let (cost, charge) = if outcome.attempts.is_empty() {
-                                    let cost = answer_cost(
-                                        &candidate.model,
-                                        is_free,
-                                        &outcome.usage,
-                                        ep.api == Api::Anthropic,
-                                        &candidate.estimate,
-                                    );
-                                    (cost, cost.unwrap_or(0))
-                                } else {
-                                    let known: Vec<_> = std::iter::once(&candidate.model)
-                                        .chain(&ep.static_models)
-                                        .collect();
-                                    attempts_cost(
-                                        &outcome.attempts,
-                                        &known,
-                                        ep.free,
-                                        &candidate.estimate,
-                                    )
-                                };
-                                self.record_spend(charge);
-                                return finalize_response(
-                                    outcome,
-                                    req.json_schema.as_ref(),
-                                    ep.id.clone(),
-                                    candidate.model.id.clone(),
-                                    // A model that costs may have taken over from one that does not.
-                                    is_free && cost == Some(0),
-                                    cost,
-                                    candidate.reason,
-                                );
-                            }
-                            Err(Error::ModelNotFound { message, .. }) if ep.dynamic_models => {
-                                // The server may have changed its model: look again, once.
-                                self.discovery.invalidate(&ep.id);
-                                last_err = Some(Error::ModelNotFound {
-                                    endpoint: ep.id.clone(),
-                                    model: candidate.model.id.clone(),
-                                    message,
-                                });
-                                let found = if rediscovered.contains(&ep.id) {
-                                    None
-                                } else {
-                                    rediscovered.push(ep.id.clone());
-                                    self.replacement(ep, &candidate, req, input_tokens).await
-                                };
-                                match found {
-                                    Some(new) => {
-                                        remaining.retain(|c| {
-                                            c.endpoint_id != new.endpoint_id
-                                                || c.model.id != new.model.id
-                                        });
-                                        remaining.insert(0, new);
-                                    }
-                                    None => self.health.trip_model(&ep.id, &candidate.model.id),
-                                }
-                            }
-                            Err(Error::ContextTooLarge {
-                                endpoint,
-                                model,
-                                message,
-                                max_window,
-                            }) => {
-                                let cap = max_window.unwrap_or(input_tokens);
-                                self.health.record_size_cap(&endpoint, &model, cap);
-                                last_err = Some(Error::ContextTooLarge {
-                                    endpoint,
-                                    model,
-                                    message,
-                                    max_window,
-                                });
-                            }
-                            Err(err @ (Error::Stopped { .. } | Error::Cancelled)) => {
-                                return Err(self.stopped(err, &candidate, heard));
-                            }
-                            Err(err) => {
-                                if matches!(
-                                    err,
-                                    Error::RateLimited { .. } | Error::Provider { status: 503, .. }
-                                ) {
-                                    self.concurrency.record_overload(&ep.id);
-                                }
-                                if matches!(err, Error::Network { .. }) {
-                                    self.health.trip_endpoint(&ep.id);
-                                } else if err.trips_breaker() {
-                                    self.health.trip_model(&ep.id, &candidate.model.id);
-                                }
-                                last_err = Some(err);
-                            }
-                        }
+                        .await
                     }
+                };
+                if let Some(end) = asked {
+                    return end;
                 }
             }
         }
 
-        Err(last_err.unwrap_or(match req.policy.spend {
-            SpendPolicy::FreeOnly => Error::NoFreeEndpoint,
-            _ => Error::NoEndpoint,
-        }))
+        Err(search.last_err.unwrap_or_else(|| nothing_to_ask(req)))
+    }
+
+    /// Takes the next candidate out of a pool, with a slot on its endpoint.
+    async fn next_with_a_slot(
+        &self,
+        remaining: &mut Vec<Candidate>,
+        req: &InferenceRequest,
+    ) -> Result<(Candidate, ConcurrencyPermit), Error> {
+        // Pass 1: immediate spillover to the highest-ranked candidate with an idle slot.
+        let acquired = remaining.iter().enumerate().find_map(|(idx, c)| {
+            self.concurrency
+                .try_acquire(&c.endpoint_id)
+                .map(|permit| (idx, permit))
+        });
+
+        // Check spend/consent policy on the next candidate before waiting on a paid slot.
+        if acquired.is_none() {
+            if let Some(first) = remaining.first() {
+                if first.cost_class != CostClass::Free {
+                    self.enforce_paid_policy(first, req)?;
+                }
+            }
+        }
+
+        // Pass 2: all remaining candidates in this pool are saturated; wait for a free permit.
+        let (chosen_idx, permit) = match acquired {
+            Some(pair) => pair,
+            None => {
+                let ids: Vec<String> = remaining.iter().map(|c| c.endpoint_id.clone()).collect();
+                self.concurrency
+                    .acquire_any(&ids, &req.stop, Some(self.slot_wait_timeout))
+                    .await?
+            }
+        };
+        Ok((remaining.remove(chosen_idx), permit))
+    }
+
+    /// Asks a custom backend. `None` when the next candidate is to be asked.
+    async fn ask_backend<'cb>(
+        &self,
+        req: &InferenceRequest,
+        candidate: Candidate,
+        mut on_chunk: Option<&mut (dyn FnMut(StreamChunk) + Send + 'cb)>,
+        search: &mut Search,
+    ) -> Option<Result<InferenceResponse, Error>> {
+        let streaming = on_chunk.is_some();
+        let is_free = candidate.cost_class == CostClass::Free;
+        // What this candidate has already passed on to the caller.
+        let mut heard: Option<String> = None;
+        let mut relay = |chunk: StreamChunk| {
+            let (StreamChunk::Text(t) | StreamChunk::Reasoning(t)) = &chunk;
+            heard.get_or_insert_with(String::new).push_str(t);
+            if let Some(cb) = on_chunk.as_deref_mut() {
+                cb(chunk);
+            }
+        };
+
+        let started = Instant::now();
+        let backend = self
+            .custom_backends
+            .iter()
+            .find(|b| b.id() == candidate.endpoint_id)?;
+        let call_res = if streaming {
+            backend
+                .infer_stream(&candidate.model.id, req, &mut relay)
+                .await
+        } else {
+            backend.infer(&candidate.model.id, req).await
+        };
+        match no_second_answer(call_res, &heard, &candidate.endpoint_id) {
+            Ok(mut resp) => {
+                resp.was_free = is_free;
+                resp.cost_microdollars = resp.cost_microdollars.or_else(|| {
+                    answer_cost(
+                        &candidate.model,
+                        is_free,
+                        &resp.usage,
+                        false,
+                        &candidate.estimate,
+                    )
+                });
+                resp.decision_reason = candidate.reason;
+                self.concurrency.record_success(&candidate.endpoint_id);
+                self.health.record_speed(
+                    &candidate.endpoint_id,
+                    &candidate.model.id,
+                    resp.usage.output_tokens,
+                    started.elapsed(),
+                );
+                if !is_free {
+                    self.record_spend(resp.cost_microdollars.unwrap_or(0));
+                }
+                Some(Ok(resp))
+            }
+            Err(err @ (Error::Stopped { .. } | Error::Cancelled)) => {
+                Some(Err(self.stopped(err, &candidate, heard)))
+            }
+            Err(err) => {
+                if matches!(
+                    err,
+                    Error::RateLimited { .. } | Error::Provider { status: 503, .. }
+                ) {
+                    self.concurrency.record_overload(&candidate.endpoint_id);
+                }
+                if err.trips_breaker() {
+                    self.health
+                        .trip_model(&candidate.endpoint_id, &candidate.model.id);
+                }
+                search.last_err = Some(err);
+                None
+            }
+        }
+    }
+
+    /// Asks an HTTP endpoint. `None` when the next candidate is to be asked.
+    async fn ask_endpoint<'cb>(
+        &self,
+        req: &InferenceRequest,
+        candidate: Candidate,
+        mut on_chunk: Option<&mut (dyn FnMut(StreamChunk) + Send + 'cb)>,
+        remaining: &mut Vec<Candidate>,
+        search: &mut Search,
+    ) -> Option<Result<InferenceResponse, Error>> {
+        let streaming = on_chunk.is_some();
+        // What this candidate has already passed on to the caller.
+        let mut heard: Option<String> = None;
+        let mut relay = |chunk: StreamChunk| {
+            let (StreamChunk::Text(t) | StreamChunk::Reasoning(t)) = &chunk;
+            heard.get_or_insert_with(String::new).push_str(t);
+            if let Some(cb) = on_chunk.as_deref_mut() {
+                cb(chunk);
+            }
+        };
+
+        let started = Instant::now();
+        let ep = self
+            .endpoints
+            .iter()
+            .find(|e| e.id == candidate.endpoint_id)?;
+        let active_secrets = req.secrets_ref().unwrap_or(self.secrets.as_ref());
+        let key = match ep.resolve_key_async(active_secrets).await {
+            Ok(k) => k,
+            Err(e) => {
+                search.last_err = Some(e);
+                return None;
+            }
+        };
+        let rules = CallRules {
+            exact_base: self.exact_base_urls,
+            refusal_fallback: req.refusal_fallback && (ep.free || self.may_pay_any_price(req)),
+        };
+        let res = call_endpoint(
+            self.http_for(ep),
+            ep,
+            key.as_ref(),
+            &candidate.model.id,
+            req,
+            rules,
+            if streaming { Some(&mut relay) } else { None },
+        )
+        .await;
+        match no_second_answer(res, &heard, &ep.id) {
+            Ok(outcome) => Some(self.answered(ep, candidate, outcome, started, req)),
+            Err(Error::ModelNotFound { message, .. }) if ep.dynamic_models => {
+                // The server may have changed its model: look again, once.
+                self.discovery.invalidate(&ep.id);
+                search.last_err = Some(Error::ModelNotFound {
+                    endpoint: ep.id.clone(),
+                    model: candidate.model.id.clone(),
+                    message,
+                });
+                let found = if search.rediscovered.contains(&ep.id) {
+                    None
+                } else {
+                    search.rediscovered.push(ep.id.clone());
+                    self.replacement(ep, &candidate, req, search.input_tokens)
+                        .await
+                };
+                match found {
+                    Some(new) => {
+                        remaining.retain(|c| {
+                            c.endpoint_id != new.endpoint_id || c.model.id != new.model.id
+                        });
+                        remaining.insert(0, new);
+                    }
+                    None => self.health.trip_model(&ep.id, &candidate.model.id),
+                }
+                None
+            }
+            Err(Error::ContextTooLarge {
+                endpoint,
+                model,
+                message,
+                max_window,
+            }) => {
+                let cap = max_window.unwrap_or(search.input_tokens);
+                self.health.record_size_cap(&endpoint, &model, cap);
+                search.last_err = Some(Error::ContextTooLarge {
+                    endpoint,
+                    model,
+                    message,
+                    max_window,
+                });
+                None
+            }
+            Err(err @ (Error::Stopped { .. } | Error::Cancelled)) => {
+                Some(Err(self.stopped(err, &candidate, heard)))
+            }
+            Err(err) => {
+                if matches!(
+                    err,
+                    Error::RateLimited { .. } | Error::Provider { status: 503, .. }
+                ) {
+                    self.concurrency.record_overload(&ep.id);
+                }
+                if matches!(err, Error::Network { .. }) {
+                    self.health.trip_endpoint(&ep.id);
+                } else if err.trips_breaker() {
+                    self.health.trip_model(&ep.id, &candidate.model.id);
+                }
+                search.last_err = Some(err);
+                None
+            }
+        }
+    }
+
+    /// Notes what an answer of an HTTP endpoint took and cost, and makes it ready for the caller.
+    fn answered(
+        &self,
+        ep: &EndpointConfig,
+        candidate: Candidate,
+        outcome: WireOutcome,
+        started: Instant,
+        req: &InferenceRequest,
+    ) -> Result<InferenceResponse, Error> {
+        let is_free = candidate.cost_class == CostClass::Free;
+        let elapsed = started.elapsed();
+        self.concurrency.record_success(&ep.id);
+        self.health.record_speed(
+            &ep.id,
+            &candidate.model.id,
+            outcome.usage.output_tokens,
+            elapsed,
+        );
+        let (cost, charge) = answer_charge(ep, &candidate, is_free, &outcome);
+        self.record_spend(charge);
+        finalize_response(
+            outcome,
+            req.json_schema.as_ref(),
+            ep.id.clone(),
+            candidate.model.id.clone(),
+            // A model that costs may have taken over from one that does not.
+            is_free && cost == Some(0),
+            cost,
+            candidate.reason,
+        )
     }
 
     /// The best model that an endpoint has now in place of one that is gone. Every rule of the
@@ -698,7 +709,7 @@ impl Engine {
                     let cache_is_apart = self
                         .endpoints
                         .iter()
-                        .any(|ep| ep.id == candidate.endpoint_id && ep.api == Api::Anthropic);
+                        .any(|ep| ep.id == candidate.endpoint_id && counts_cache_apart(ep.api));
                     usage_microdollars(&candidate.model, usage, cache_is_apart)
                 }
                 _ => 0,
@@ -713,6 +724,77 @@ impl Engine {
             budget.record(microdollars);
         }
     }
+}
+
+/// What one request has found out so far, on its way from candidate to candidate.
+struct Search {
+    input_tokens: u64,
+    last_err: Option<Error>,
+    /// Endpoints whose models were already looked up again in this call.
+    rediscovered: Vec<String>,
+}
+
+/// The error of a request that no endpoint could be asked for.
+fn nothing_to_ask(req: &InferenceRequest) -> Error {
+    match req.policy.spend {
+        SpendPolicy::FreeOnly => Error::NoFreeEndpoint,
+        _ => Error::NoEndpoint,
+    }
+}
+
+/// The candidates in the order they are asked, in one pool or two. When policy prefers free
+/// endpoints, spill and wait across free candidates first so a saturated free endpoint never
+/// silently spills to a paid host. Only advance to paid candidates (still gated by
+/// consent/budget) if every free candidate fails at runtime.
+fn pools(ranked: Vec<Candidate>, req: &InferenceRequest) -> Vec<Vec<Candidate>> {
+    let prefers_free = matches!(
+        req.policy.spend,
+        SpendPolicy::FreeOnly | SpendPolicy::FreePreferredWithConsent
+    ) || req.job.background;
+    if !prefers_free {
+        return vec![ranked];
+    }
+    let (free_pool, paid_pool): (Vec<_>, Vec<_>) = ranked
+        .into_iter()
+        .partition(|c| c.cost_class == CostClass::Free);
+    let mut out = Vec::new();
+    if !free_pool.is_empty() {
+        out.push(free_pool);
+    }
+    if !paid_pool.is_empty() {
+        out.push(paid_pool);
+    }
+    out
+}
+
+/// True where the service counts the tokens read from its cache beside the input, and not as a
+/// part of it. Only Anthropic does so.
+fn counts_cache_apart(api: Api) -> bool {
+    api == Api::Anthropic
+}
+
+/// What an answer of an HTTP endpoint cost, and what is charged to the budget for it. The cost
+/// is `None` when a price is unknown; the charge is then never less than the estimate.
+fn answer_charge(
+    ep: &EndpointConfig,
+    candidate: &Candidate,
+    is_free: bool,
+    outcome: &WireOutcome,
+) -> (Option<u64>, u64) {
+    if outcome.attempts.is_empty() {
+        let cost = answer_cost(
+            &candidate.model,
+            is_free,
+            &outcome.usage,
+            counts_cache_apart(ep.api),
+            &candidate.estimate,
+        );
+        return (cost, cost.unwrap_or(0));
+    }
+    let known: Vec<_> = std::iter::once(&candidate.model)
+        .chain(&ep.static_models)
+        .collect();
+    attempts_cost(&outcome.attempts, &known, ep.free, &candidate.estimate)
 }
 
 /// After a part of an answer has reached the caller, another model must not begin a new one

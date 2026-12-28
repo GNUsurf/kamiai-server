@@ -332,7 +332,7 @@ src/
   blocking.rs   Optional BlockingEngine facade (feature = "blocking")
   apple_fm.rs   Optional Apple on-device backend (feature = "apple-foundation-models")
   concurrency.rs Per-endpoint limits on simultaneous requests
-  client.rs     Wire adapters, streaming, cancellation, schema degradation, CustomBackend
+  client.rs     Client root; client/ holds shared types (CustomBackend), retry and schema degradation, SSE framing and cancellation, and one wire adapter per protocol (anthropic, openai_responses, openai_chat with Google)
   discovery.rs  EndpointConfig, TTL DiscoveryCache, /v1/models parsing, port probing
   policy.rs     JobSpec, Tier, Effort, Policy, SpendPolicy, LocalityPolicy, Target
   provider.rs   Api, CostClass, ModelInfo, ProviderSpec, Registry
